@@ -5,6 +5,16 @@ import {decodeSave, nativeSaves, saveRoot} from './ppsspp-save.mjs';
 
 let core, contentReader, canvas, timer, saves, paused = true, stopped = false, ready = false, nextTick = 0;
 let commands = Promise.resolve();
+let ioDepth = 0, ioEpoch = 0;
+const reportIo = phase => {
+  if (phase === 'start') {
+    ioDepth++; ioEpoch++;
+    if (ioDepth === 1) postMessage({kind: 'io-activity', active: true});
+  } else {
+    ioDepth = Math.max(0, ioDepth - 1); ioEpoch++;
+    if (ioDepth === 0) postMessage({kind: 'io-activity', active: false});
+  }
+};
 const reply = (id, value, transfer = []) => postMessage({id, value}, transfer);
 const fail = (id, error) => {postMessage({kind: 'diagnostic', message: error.stack || error.message}); postMessage({id, error: error.message || 'PPSSPP_RUNTIME_FAILED'});};
 const ticks = new MessageChannel();
@@ -53,12 +63,13 @@ async function start(value) {
   }
   saves = await nativeSaves(core, {identity: value.source.sha256, mac, restore: restored,
     publish: value => postMessage({kind: 'save-status', value})});
-  const path = value.projectEntryPath ? mountProject(core.FS, value.source, contentReader, value.projectEntryPath)
-    : mountDisc(core.FS, value.source, contentReader);
+  const path = value.projectEntryPath ? mountProject(core.FS, value.source, contentReader, value.projectEntryPath, reportIo)
+    : mountDisc(core.FS, value.source, contentReader, reportIo);
   if (!core.ccall('psp_start', 'number', ['string', 'string'], [path, mac])) throw new Error('PPSSPP_START_FAILED');
-  const deadline = performance.now() + 45000;
+  let deadline = performance.now() + 45000, seenIo = ioEpoch;
   while (!ready) {
     const state = core._psp_step();
+    if (ioEpoch !== seenIo || ioDepth > 0) {seenIo = ioEpoch; deadline = performance.now() + 45000;}
     if (!state || performance.now() >= deadline) throw new Error('PPSSPP_START_FAILED');
     ready = state === 2;
     await new Promise(resolve => setTimeout(resolve, 0));

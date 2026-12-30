@@ -172,3 +172,80 @@ test('malformed JSON and null records have a stable checkpoint error before boot
     assert.equal(next.calls.length, 0);
   }
 });
+
+test('worker start slides its 45s boot deadline during active disc IO and still times out when idle', async () => {
+  const runStart = async ({withIo}) => {
+    const messages = [];
+    let now = 0, stepCount = 0, onIoCb = null;
+    const core = {
+      retromFrameInterval: 1000 / 60,
+      FS: {mkdirTree() {}, readdir: () => ['.', '..']},
+      ccall: () => 1,
+      _psp_step: () => {
+        stepCount++;
+        if (withIo) {
+          onIoCb?.('start');
+          now += 20000;
+          onIoCb?.('end');
+        } else {
+          now += 20000;
+        }
+        return stepCount >= 4 ? 2 : 1;
+      },
+      _psp_pause() {}, _psp_save_ready: () => 1, _psp_input() {}, _psp_stop() {},
+      PThread: {terminateAllThreads() {}},
+    };
+    const context = vm.createContext({
+      Uint8Array, DataView, TextEncoder, TextDecoder, Blob,
+      performance: {now: () => now}, crypto: webcrypto,
+      MessageChannel: class {constructor() {this.port1 = {close() {}}; this.port2 = {close() {}, postMessage() {}};}} ,
+      setTimeout: fn => setImmediate(fn), clearTimeout() {},
+      self: {crossOriginIsolated: true}, navigator: {hardwareConcurrency: 4},
+      postMessage: msg => messages.push(msg),
+    });
+    const source = await readFile(new URL('../ppsspp.worker.mjs', import.meta.url), 'utf8');
+    const module = new vm.SourceTextModule(source, {context, importModuleDynamically: async () => {
+      const native = new vm.SyntheticModule(['default'], function () {this.setExport('default', async () => core);}, {context});
+      await native.link(() => {}); await native.evaluate(); return native;
+    }});
+    await module.link(async specifier => specifier.includes('save') ? new vm.SourceTextModule(
+      await readFile(new URL('../ppsspp-save.mjs', import.meta.url), 'utf8'), {context}) : specifier.includes('content') ? new vm.SyntheticModule(['loadContentReader', 'contentAbi', 'contractSha256', 'verifiedAsset'], function () {
+      this.setExport('loadContentReader', async () => ({close() {}}));
+      this.setExport('contentAbi', 'content-io-v1'); this.setExport('contractSha256', 'a'.repeat(64));
+      this.setExport('verifiedAsset', verifiedAsset);
+    }, {context}) : specifier.includes('disc') ? new vm.SyntheticModule(['mountDisc'], function () {
+      this.setExport('mountDisc', (_fs, _src, _reader, onIo) => {onIoCb = onIo; return '/game/content.iso';});
+    }, {context}) : new vm.SyntheticModule(['mountProject'], function () {
+      this.setExport('mountProject', () => '/save/PSP/GAME/content/launcher.pbp');
+    }, {context}));
+    await module.evaluate();
+    const id = 1;
+    context.self.onmessage({data: {id, type: 'start', value: {
+      canvas: {}, restore: null, source: {sha256: 'a'.repeat(64), sizeBytes: 3},
+      assets: {'ppsspp.js': 'blob:https://core.test/module', 'ppsspp.wasm': 'blob:https://core.test/wasm', 'ppsspp.data': 'blob:https://core.test/data'},
+    }}});
+    for (let i = 0; i < 60 && !messages.some(m => m.id === id); i++) {
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    const reply = messages.find(m => m.id === id);
+    const ioEvents = messages.filter(m => m.kind === 'io-activity');
+    if (reply && !reply.error) {
+      context.self.onmessage({data: {id: 2, type: 'stop'}});
+      for (let i = 0; i < 20 && !messages.some(m => m.id === 2); i++) {
+        await new Promise(resolve => setImmediate(resolve));
+      }
+    }
+    return {reply, ioEvents};
+  };
+
+  // 4 steps x 20s = 80s (> 45s) WITH active IO succeeds and emits io-activity transitions.
+  const slowIo = await runStart({withIo: true});
+  assert.equal(slowIo.reply?.error, undefined);
+  assert.equal(slowIo.reply?.value?.ready, true);
+  assert.ok(slowIo.ioEvents.some(e => e.active === true));
+  assert.ok(slowIo.ioEvents.some(e => e.active === false));
+
+  // 4 steps x 20s = 80s (> 45s) WITHOUT any IO still fails at 45s with PPSSPP_START_FAILED.
+  const idleHang = await runStart({withIo: false});
+  assert.equal(idleHang.reply?.error, 'PPSSPP_START_FAILED');
+});

@@ -63,3 +63,78 @@ test('availability reads cached worker status and acknowledges only the exported
   assert.equal(core.getCheckpointAvailability().blocker, 'NOT_READY');
   assert.equal(terminated, true); assert.equal(owner.children.length, 0);
 });
+test('pause and start defer operation timeouts while worker reports active content IO, while idle operations and stop still time out', async () => {
+  const timers = [];
+  let now = 0, worker;
+  const fakeSetTimeout = (fn, ms) => {const t = {fn, at: now + ms, cleared: false}; timers.push(t); return t;};
+  const fakeClearTimeout = t => {if (t) t.cleared = true;};
+  const advance = ms => {
+    now += ms;
+    for (const t of [...timers]) {
+      if (!t.cleared && t.at <= now) {t.cleared = true; t.fn();}
+    }
+  };
+  const context = vm.createContext({URL});
+  const source = await readFile(new URL('../ppsspp-host.mjs', import.meta.url), 'utf8');
+  const module = new vm.SourceTextModule(source, {context, initializeImportMeta: meta => {meta.url = 'https://core.test/ppsspp-host.mjs';}});
+  await module.link(specifier => specifier.includes('content') ? new vm.SyntheticModule(['contentAbi', 'contractSha256', 'validateContent', 'verifiedAsset'], function () {
+    this.setExport('contentAbi', contentAbi); this.setExport('contractSha256', contractSha256); this.setExport('validateContent', validateContent);
+    this.setExport('verifiedAsset', verifiedAsset);
+  }, {context}) : new vm.SyntheticModule([specifier.includes('input') ? 'installInput' : 'createAudio'], function () {
+    this.setExport(specifier.includes('input') ? 'installInput' : 'createAudio', specifier.includes('input') ? () => ({stop() {}, pause() {}}) : () => ({stop: async () => {}, pause: async () => {}, push() {}}));
+  }, {context}));
+  await module.evaluate();
+  const children = [], canvas = {focus() {}, transferControlToOffscreen: () => ({}), remove() {children.splice(children.indexOf(canvas), 1);}};
+  const pendingIds = new Map();
+  class FakeWorker {
+    constructor() {worker = this;}
+    terminate() {}
+    postMessage(message) {
+      pendingIds.set(message.type, message.id);
+      if (message.type === 'start') {
+        queueMicrotask(() => {
+          this.onmessage({data: {kind: 'content-client-ready', abi: contentAbi, contractSha256}});
+          this.onmessage({data: {id: message.id, value: null}});
+        });
+      }
+    }
+  }
+  const target = {append: value => children.push(value), ownerDocument: {defaultView: {Worker: FakeWorker, setTimeout: fakeSetTimeout, clearTimeout: fakeClearTimeout}, createElement: () => canvas}};
+  const core = await module.namespace.createPPSSPPHost({target, source: {sha256: 'a'.repeat(64), sizeBytes: 3},
+    assets: {'ppsspp.worker.mjs': 'blob:https://core.test/worker', 'ppsspp.js': 'blob:https://core.test/module',
+      'ppsspp.wasm': 'blob:https://core.test/wasm', 'ppsspp.data': 'blob:https://core.test/data'},
+    content: {abi: contentAbi, contractSha256, sizeBytes: 3, objectKey: 'b'.repeat(64), syncClientUrl: 'blob:https://core.test/client',
+      buffer: new SharedArrayBuffer(262208), port: {postMessage() {}}}});
+
+  // Worker starts streaming ISO blocks over weak network before pause is requested.
+  worker.onmessage({data: {kind: 'io-activity', active: true}});
+  let pauseSettled = false;
+  const pausing = core.pause().then(() => {pauseSettled = true;});
+  advance(25000);
+  await Promise.resolve();
+  assert.equal(pauseSettled, false, 'pause must not time out while content IO is actively running');
+
+  // Repeated 10s chunks between brief idle gaps also keep sliding the idle timeout.
+  worker.onmessage({data: {kind: 'io-activity', active: false}});
+  advance(10000);
+  worker.onmessage({data: {kind: 'io-activity', active: true}});
+  advance(20000);
+  worker.onmessage({data: {kind: 'io-activity', active: false}});
+  advance(10000);
+  worker.onmessage({data: {id: pendingIds.get('pause'), value: null}});
+  await pausing;
+  assert.equal(pauseSettled, true);
+
+  // Without IO activity, a hung command still times out after 15 seconds.
+  const hungResume = core.resume();
+  await new Promise(r => setImmediate(r));
+  advance(15000);
+  await assert.rejects(hungResume, /PPSSPP_OPERATION_TIMEOUT/);
+
+  // Stop still completes promptly via its bounded timeout even if IO is stuck active.
+  worker.onmessage({data: {kind: 'io-activity', active: true}});
+  const stopping = core.stop();
+  await new Promise(r => setImmediate(r));
+  advance(15000);
+  await stopping;
+});

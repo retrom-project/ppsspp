@@ -48,3 +48,32 @@ test('virtual disc exposes full size and seeking while its backing allocation st
   assert.equal(node.stream_ops.llseek({position: 0}, -3, 2), source.sizeBytes - 3);
   assert.throws(() => node.stream_ops.llseek({position: 0}, -1, 0)); assert.equal(t.calls.length, 1);
 });
+test('discReader skips IO callbacks on L1 tryReadInto hits and wraps blocking readInto calls', () => {
+  const events = [], calls = [];
+  let cacheHit = true;
+  const reader = {
+    tryReadInto(position, output) {
+      if (!cacheHit) return null;
+      output.fill(7);
+      return output.length;
+    },
+    readInto(position, output) {
+      calls.push({position, length: output.length});
+      output.fill(9);
+      return output.length;
+    },
+    close() {},
+  };
+  const read = discReader(source, reader, phase => events.push(phase));
+  const out = new Uint8Array(16);
+  assert.equal(read(out, 0, 16, 0), 16);
+  assert.equal(out[0], 7);
+  assert.deepEqual(events, []);
+  assert.equal(calls.length, 0);
+
+  cacheHit = false;
+  assert.equal(read(out, 0, 16, 0), 16);
+  assert.equal(out[0], 9);
+  assert.deepEqual(events, ['start', 'end']);
+  assert.equal(calls.length, 1);
+});

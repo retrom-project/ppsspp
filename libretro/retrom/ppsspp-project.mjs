@@ -6,8 +6,8 @@ const safePath = path => typeof path === 'string' && path.length > 0 && path.len
 
 // Retrom supplies an immutable STORE ZIP. Only its bounded directory is read at
 // mount time; native file reads continue through the same single Range reader.
-export function projectMembers(source, reader) {
-  const range = discReader(source, reader);
+export function projectMembers(source, reader, onIo) {
+  const range = discReader(source, reader, onIo);
   const read = (position, length) => {
     const bytes = new Uint8Array(length);
     if (range(bytes, 0, length, position) !== length) invalid();
@@ -45,9 +45,9 @@ export function projectMembers(source, reader) {
   return {members, range};
 }
 
-export function mountProject(FS, source, reader, entryPath) {
+export function mountProject(FS, source, reader, entryPath, onIo) {
   if (!safePath(entryPath)) invalid();
-  const {members, range} = projectMembers(source, reader);
+  const {members, range} = projectMembers(source, reader, onIo);
   const entry = members.find(member => member.path === entryPath);
   if (!entry || entry.sizeBytes < 4) invalid();
   const magic = new Uint8Array(4); range(magic, 0, 4, entry.offset);
