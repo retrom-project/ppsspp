@@ -16,9 +16,15 @@ export async function createPPSSPPHost({target, source, restore, onFailure, sign
     audio = createAudio(win);
   } catch (error) {worker?.terminate(); canvas.remove(); throw error;}
   const pending = new Map();
-  let sequence = 0, stopped = false, frames = 0, contentReady = false, stopPromise;
+  let sequence = 0, stopped = false, frames = 0, contentReady = false, stopPromise, ioActive = false;
   let saveStatus = {available: false, blocker: 'NOT_READY'};
-  const rejectAll = error => {for (const item of pending.values()) {win.clearTimeout(item.timer); item.reject(error);} pending.clear();};
+  const clearTimer = item => {if (item.timer !== null) {win.clearTimeout(item.timer); item.timer = null;}};
+  const armTimer = (id, item) => {
+    clearTimer(item);
+    if (item.deferOnIo && ioActive) return;
+    item.timer = win.setTimeout(() => {pending.delete(id); item.reject(new Error('PPSSPP_OPERATION_TIMEOUT'));}, item.timeout);
+  };
+  const rejectAll = error => {for (const item of pending.values()) {clearTimer(item); item.reject(error);} pending.clear();};
   const fatal = error => {rejectAll(error); if (!stopped) {onFailure(error); void stop();}};
   worker.onerror = () => fatal(new Error('PPSSPP_WORKER_FAILED'));
   worker.onmessage = ({data}) => {
@@ -30,18 +36,25 @@ export async function createPPSSPPHost({target, source, restore, onFailure, sign
     if (data.kind === 'frames') {frames = data.value; return;}
     if (data.kind === 'save-status') {saveStatus = data.value; return;}
     if (data.kind === 'diagnostic') {console.warn('PPSSPP:', data.message); return;}
+    if (data.kind === 'io-activity') {
+      ioActive = Boolean(data.active);
+      for (const [id, item] of pending) {if (item.deferOnIo) armTimer(id, item);}
+      return;
+    }
     if (data.id === 0 && data.error) {fatal(new Error(data.error)); return;}
     const item = pending.get(data.id);
     if (!item) return;
-    pending.delete(data.id); win.clearTimeout(item.timer);
+    pending.delete(data.id); clearTimer(item);
     data.error ? item.reject(new Error(data.error)) : item.resolve(data.value);
   };
   function call(type, value, transfers = []) {
     if (stopped) return Promise.reject(new Error('PPSSPP_RUNTIME_EXITED'));
-    const id = ++sequence;
+    const id = ++sequence, timeout = type === 'start' ? 90000 : type === 'stop' ? (ioActive ? 500 : 1500) : 15000, deferOnIo = type !== 'stop';
     return new Promise((resolve, reject) => {
-      const timer = win.setTimeout(() => {pending.delete(id); reject(new Error('PPSSPP_OPERATION_TIMEOUT'));}, type === 'start' ? 90000 : 15000);
-      pending.set(id, {resolve, reject, timer}); worker.postMessage({id, type, value}, transfers);
+      const item = {resolve, reject, timer: null, timeout, deferOnIo};
+      pending.set(id, item);
+      armTimer(id, item);
+      worker.postMessage({id, type, value}, transfers);
     });
   }
   let input;
