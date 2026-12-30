@@ -21,6 +21,7 @@ export function discReader(source, reader, onIo) {
       onIo?.('start');
       let bytes;
       try {bytes = reader.readInto(position + done, target);}
+      catch (error) {onIo?.('error', error); throw error;}
       finally {onIo?.('end');}
       if (bytes !== size) {
         reader.close(); throw Error('CONTENT_IO_LENGTH_MISMATCH');

@@ -131,10 +131,12 @@ test('pause and start defer operation timeouts while worker reports active conte
   advance(15000);
   await assert.rejects(hungResume, /PPSSPP_OPERATION_TIMEOUT/);
 
-  // Stop still completes promptly via its bounded timeout even if IO is stuck active.
+  // Stop completes promptly via a short teardown timeout even if IO is stuck active.
   worker.onmessage({data: {kind: 'io-activity', active: true}});
-  const stopping = core.stop();
+  let stopDone = false;
+  const stopping = core.stop().then(() => {stopDone = true;});
   await new Promise(r => setImmediate(r));
-  advance(15000);
+  advance(500);
   await stopping;
+  assert.equal(stopDone, true);
 });

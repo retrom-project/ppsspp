@@ -49,7 +49,7 @@ export async function createPPSSPPHost({target, source, restore, onFailure, sign
   };
   function call(type, value, transfers = []) {
     if (stopped) return Promise.reject(new Error('PPSSPP_RUNTIME_EXITED'));
-    const id = ++sequence, timeout = type === 'start' ? 90000 : 15000, deferOnIo = type !== 'stop';
+    const id = ++sequence, timeout = type === 'start' ? 90000 : type === 'stop' ? (ioActive ? 500 : 1500) : 15000, deferOnIo = type !== 'stop';
     return new Promise((resolve, reject) => {
       const item = {resolve, reject, timer: null, timeout, deferOnIo};
       pending.set(id, item);

@@ -10,6 +10,8 @@ const reportIo = phase => {
   if (phase === 'start') {
     ioDepth++; ioEpoch++;
     if (ioDepth === 1) postMessage({kind: 'io-activity', active: true});
+  } else if (phase === 'error') {
+    crashed = true;
   } else {
     ioDepth = Math.max(0, ioDepth - 1); ioEpoch++;
     if (ioDepth === 0) postMessage({kind: 'io-activity', active: false});
