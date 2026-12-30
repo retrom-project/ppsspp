@@ -3,7 +3,7 @@ import {mountDisc} from './ppsspp-disc.mjs';
 import {mountProject} from './ppsspp-project.mjs';
 import {decodeSave, nativeSaves, saveRoot} from './ppsspp-save.mjs';
 
-let core, contentReader, canvas, timer, saves, paused = true, stopped = false, ready = false, nextTick = 0;
+let core, contentReader, canvas, timer, saves, paused = true, stopped = false, ready = false, crashed = false, nextTick = 0;
 let commands = Promise.resolve();
 let ioDepth = 0, ioEpoch = 0;
 const reportIo = phase => {
@@ -40,7 +40,7 @@ function loop() {
       if (ready) await saves.refresh();
       nextTick = paused ? performance.now() : Math.max(nextTick + core.retromFrameInterval, start);
       scheduleLoop(paused ? 100 : Math.max(0, nextTick - performance.now()));
-    } catch (error) {paused = true; fail(0, error);}
+    } catch (error) {paused = true; crashed = true; fail(0, error);}
   });
 }
 async function start(value) {
@@ -65,15 +65,17 @@ async function start(value) {
     publish: value => postMessage({kind: 'save-status', value})});
   const path = value.projectEntryPath ? mountProject(core.FS, value.source, contentReader, value.projectEntryPath, reportIo)
     : mountDisc(core.FS, value.source, contentReader, reportIo);
-  if (!core.ccall('psp_start', 'number', ['string', 'string'], [path, mac])) throw new Error('PPSSPP_START_FAILED');
-  let deadline = performance.now() + 45000, seenIo = ioEpoch;
-  while (!ready) {
-    const state = core._psp_step();
-    if (ioEpoch !== seenIo || ioDepth > 0) {seenIo = ioEpoch; deadline = performance.now() + 45000;}
-    if (!state || performance.now() >= deadline) throw new Error('PPSSPP_START_FAILED');
-    ready = state === 2;
-    await new Promise(resolve => setTimeout(resolve, 0));
-  }
+  try {
+    if (!core.ccall('psp_start', 'number', ['string', 'string'], [path, mac])) throw new Error('PPSSPP_START_FAILED');
+    let deadline = performance.now() + 45000, seenIo = ioEpoch;
+    while (!ready) {
+      const state = core._psp_step();
+      if (ioEpoch !== seenIo || ioDepth > 0) {seenIo = ioEpoch; deadline = performance.now() + 45000;}
+      if (!state || performance.now() >= deadline) throw new Error('PPSSPP_START_FAILED');
+      ready = state === 2;
+      await new Promise(resolve => setTimeout(resolve, 0));
+    }
+  } catch (error) {crashed = true; throw error;}
   await saves.refresh();
   paused = false; nextTick = performance.now(); loop(); return {ready: true};
 }
@@ -92,7 +94,7 @@ async function command(type, value) {
   case 'screenshot': return canvas.convertToBlob({type: 'image/png'});
   case 'stop':
     paused = true; stopped = true; stopLoop(); saves?.dispose();
-    try {core._psp_stop();} finally {contentReader?.close(); core.PThread?.terminateAllThreads();}
+    try {if (!crashed) core._psp_stop();} finally {contentReader?.close(); core.PThread?.terminateAllThreads();}
     return;
   default: throw new Error('PPSSPP_COMMAND_INVALID');
   }

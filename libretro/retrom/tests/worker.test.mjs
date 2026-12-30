@@ -249,3 +249,62 @@ test('worker start slides its 45s boot deadline during active disc IO and still 
   const idleHang = await runStart({withIo: false});
   assert.equal(idleHang.reply?.error, 'PPSSPP_START_FAILED');
 });
+
+test('worker stop skips _psp_stop after an unwound _psp_step exception and still cleans up reader and pthreads', async () => {
+  const calls = [], messages = [];
+  let failNextStep = false;
+  const core = {
+    retromFrameInterval: 1000 / 60,
+    FS: {mkdirTree() {}, readdir: () => ['.', '..']},
+    ccall: () => 1,
+    _psp_step: () => {
+      if (failNextStep) throw new Error('CONTENT_IO_ABORTED');
+      return 2;
+    },
+    _psp_pause() {}, _psp_save_ready: () => 1, _psp_input() {},
+    _psp_stop: () => calls.push('stop'),
+    PThread: {terminateAllThreads: () => calls.push('threadsStopped')},
+  };
+  let tickHandler = null;
+  const context = vm.createContext({
+    Uint8Array, DataView, TextEncoder, TextDecoder, Blob,
+    performance, crypto: webcrypto,
+    MessageChannel: class {constructor() {this.port1 = {close() {}}; this.port2 = {close() {}, postMessage: () => {tickHandler = () => this.port1.onmessage?.({data: null});}};}},
+    setTimeout: fn => setImmediate(fn), clearTimeout() {},
+    self: {crossOriginIsolated: true}, navigator: {hardwareConcurrency: 4},
+    postMessage: msg => messages.push(msg),
+  });
+  const source = await readFile(new URL('../ppsspp.worker.mjs', import.meta.url), 'utf8');
+  const module = new vm.SourceTextModule(source, {context, importModuleDynamically: async () => {
+    const native = new vm.SyntheticModule(['default'], function () {this.setExport('default', async () => core);}, {context});
+    await native.link(() => {}); await native.evaluate(); return native;
+  }});
+  await module.link(async specifier => specifier.includes('save') ? new vm.SourceTextModule(
+    await readFile(new URL('../ppsspp-save.mjs', import.meta.url), 'utf8'), {context}) : specifier.includes('content') ? new vm.SyntheticModule(['loadContentReader', 'contentAbi', 'contractSha256', 'verifiedAsset'], function () {
+    this.setExport('loadContentReader', async () => ({close: () => calls.push('contentClosed')}));
+    this.setExport('contentAbi', 'content-io-v1'); this.setExport('contractSha256', 'a'.repeat(64));
+    this.setExport('verifiedAsset', verifiedAsset);
+  }, {context}) : specifier.includes('disc') ? new vm.SyntheticModule(['mountDisc'], function () {
+    this.setExport('mountDisc', () => '/game/content.iso');
+  }, {context}) : new vm.SyntheticModule(['mountProject'], function () {
+    this.setExport('mountProject', () => '/save/PSP/GAME/content/launcher.pbp');
+  }, {context}));
+  await module.evaluate();
+  const send = async (id, type, value) => {
+    context.self.onmessage({data: {id, type, value}});
+    for (let i = 0; i < 40 && !messages.some(m => m.id === id); i++) await new Promise(r => setImmediate(r));
+    return messages.find(m => m.id === id);
+  };
+  const started = await send(1, 'start', {canvas: {}, restore: null, source: {sha256: 'a'.repeat(64), sizeBytes: 3},
+    assets: {'ppsspp.js': 'blob:https://core.test/module', 'ppsspp.wasm': 'blob:https://core.test/wasm', 'ppsspp.data': 'blob:https://core.test/data'}});
+  assert.equal(started?.value?.ready, true);
+  failNextStep = true;
+  for (let i = 0; i < 20 && !messages.some(m => m.id === 0 && m.error); i++) {
+    tickHandler?.();
+    await new Promise(r => setImmediate(r));
+  }
+  assert.equal(messages.some(m => m.id === 0 && /CONTENT_IO_ABORTED/.test(m.error)), true);
+  const stopped = await send(2, 'stop');
+  assert.equal(stopped?.error, undefined);
+  assert.deepEqual(calls, ['contentClosed', 'threadsStopped']);
+});
